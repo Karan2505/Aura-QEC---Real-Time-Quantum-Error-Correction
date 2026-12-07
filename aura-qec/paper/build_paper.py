@@ -140,10 +140,13 @@ def fig_bb72_tradeoff():
         r = pair[("pair_both", c)]
         eb(ax, [float(r["mean_iter"])], [float(r["ler"])], [float(r["ci_lo"])], [float(r["ci_hi"])], color="#184f95",
            marker=m, ms=11 if m == "*" else 8, lw=0, ecolor="#184f95", label=lab)
+    r = [r for r in rows("oam_trio_base.csv") if float(r["scale"]) == 1.0 and r["decoder"] == "trio"][0]
+    eb(ax, [float(r["mean_iter"])], [float(r["ler"])], [float(r["ci_lo"])], [float(r["ci_hi"])], color="#7a3fb0",
+       marker="h", ms=9, lw=0, ecolor="#7a3fb0", label="OAM trio (third table for diversity)")
     ax.set_xlabel("Mean BP iterations per shot (sum over runs)")
     ax.set_ylabel("Logical error rate")
     ax.set_xlim(0, 60)
-    ax.set_ylim(.050, .085)
+    ax.set_ylim(.048, .085)
     ax.legend(fontsize=8.2, loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=2)
     return save(fig, "p2_tradeoff.png")
 
@@ -181,7 +184,8 @@ def fig_bb72_lambda():
               ("fixed_0.25", "Fixed γ = 0.25", C2, "D", single, True),
               ("oam_learned", "OAM-BP, learned Γ", C1, "o", single, True),
               ("ens_fixed4", "Ensemble, 4 members", C3, "v", ens, False),
-              ("pair_both", "OAM pair (16 + 48-state Γ)", "#184f95", "*", rows("oam_pair_cap200.csv"), False)]
+              ("pair_both", "OAM pair (16 + 48-state Γ)", "#184f95", "*", rows("oam_pair_cap200.csv"), False),
+              ("trio", "OAM trio (+ diversity table)", "#7a3fb0", "h", rows("oam_trio_base.csv"), False)]
     for n, lab, c, m, src, cap in series:
         rs = sorted([r for r in src if r["decoder"] == n and (not cap or int(r["budget"]) == 200)],
                     key=lambda r: float(r["scale"]))
@@ -194,6 +198,31 @@ def fig_bb72_lambda():
     ax.set_xticks([0.5, 0.7, 1.0])
     ax.legend(fontsize=8.5, loc="upper left")
     return save(fig, "p4_lambda.png")
+
+
+def fig_standard():
+    """BB-72 under uniform circuit-level noise (50k shots per point, shared shots)."""
+    rs = rows("standard_noise_trio.csv") + rows("standard_noise_trio_p1.csv")
+    fig, ax = plt.subplots(figsize=(6.4, 3.5))
+    series = [("bposd0_avg2_30it", "BP+OSD-0 (30 it.)", GREY, "s"),
+              ("relay1_budget200", "Relay-BP-1 (budget 200)", C4, "D"),
+              ("relay5_budget1000", "Relay-BP-5 (budget 1000)", C2, "v"),
+              ("oam16_cap200", "OAM-BP (cap 200)", C1, "o"),
+              ("oam_pair_cap200x2", "OAM pair (2 × 200)", "#184f95", "*"),
+              ("oam_trio_cap200x3", "OAM trio (3 × 200)", "#7a3fb0", "h")]
+    for n, lab, c, m in series:
+        rr = sorted([r for r in rs if r["decoder"] == n], key=lambda r: float(r["p"]))
+        x = [float(r["p"]) for r in rr]
+        eb(ax, x, [float(r["ler"]) for r in rr], [float(r["ci_lo"]) for r in rr], [float(r["ci_hi"]) for r in rr],
+           color=c, marker=m, ms=6, lw=1.4, ecolor=c, label=lab)
+    ax.set_yscale("log")
+    ax.set_xscale("log")
+    ax.set_xticks([1e-3, 2e-3, 3e-3], ["1e-3", "2e-3", "3e-3"])
+    ax.minorticks_off()
+    ax.set_xlabel("Physical error rate p (uniform circuit-level noise)")
+    ax.set_ylabel("Logical error rate")
+    ax.legend(fontsize=8.2, loc="upper left")
+    return save(fig, "p7_standard.png")
 
 
 def fig_fpga():
@@ -256,25 +285,29 @@ FIGS = {
                          "hard-decision flips; a 16-state encoder indexes a learned table Γ that sets that variable's "
                          "memory strength γ for the next iteration's prior. Orange blocks are the only additions to the "
                          "RL-BP datapath."),
-    "tradeoff": (fig_bb72_tradeoff(), "Figure 2. BB-72 [[72,12,6]] at calibrated device noise (λ = 1), 200-iteration "
+    "tradeoff": (fig_bb72_tradeoff(), "Figure 3. BB-72 [[72,12,6]] at calibrated device noise (λ = 1), 200-iteration "
                                       "worst case, same 10,000 test shots for every decoder. Whiskers: 95% Wilson "
                                       "intervals. A single learned OAM-BP run sits at the ensemble's and Relay-BP-1's "
                                       "error rate with about half of the ensemble's iterations; the OAM pair (two "
-                                      "learned tables, min-weight) is below every other decoder. Iterations are "
+                                      "learned tables, min-weight) and the OAM trio (plus a table trained for "
+                                      "diversity) are below every other decoder. Iterations are "
                                       "summed over runs."),
-    "gamma": (fig_gamma_heat(), "Figure 3. The learned memory table Γ (BB-72, λ = 1). Stable variables keep a weak "
+    "gamma": (fig_gamma_heat(), "Figure 2. The learned memory table Γ (BB-72, λ = 1). Stable variables keep a weak "
                                 "memory (γ ≈ 0.05–0.17); most states of variables that keep flipping late in "
                                 "decoding get strong memory (γ ≈ 0.27–0.33), damping the period-2 oscillation that defeats plain BP."),
     "lambda": (fig_bb72_lambda(), "Figure 4. BB-72 logical error rate against noise scale (10,000 shots per point, cap "
                                   "200 per run). The tables are trained only at λ = 1; they transfer to lower noise without "
                                   "retraining."),
-    "fpga": (fig_fpga(), "Figure 5. Measured surface-3 builds on the Kria KV260 (XCK26, 300 MHz, post-route). Left: "
+    "fpga": (fig_fpga(), "Figure 7. Measured surface-3 builds on the Kria KV260 (XCK26, 300 MHz, post-route). Left: "
                          "share of device resources. Right: co-simulation latency per decode including the OSD-0 "
-                         "fallback (values in Table 7)."),
+                         "fallback (values in Table 9)."),
 }
+FIGS["standard"] = (fig_standard(), "Figure 6. BB-72 under uniform circuit-level noise (Section 5.5), 50,000 shots per "
+                                     "point, same shots for every decoder. The OAM tables are the device-noise tables, "
+                                     "not retrained. Relay-BP-5 spends 1.8–2.2 times the trio's mean iterations.")
 _s = fig_surface()
 if _s:
-    FIGS["surface"] = (_s, "Figure 6. Surface codes with the BB-72-trained Γ table (no retraining), hardware settings "
+    FIGS["surface"] = (_s, "Figure 5. Surface codes with the BB-72-trained Γ table (no retraining), hardware settings "
                            "(α = 0.75, 30 iterations, OSD-0 fallback). MWPM shown for reference.")
 # ----------------------------------------------------------------- docx helpers
 doc = Document()
