@@ -78,6 +78,12 @@ def main():
     ap.add_argument("--memory-table2", default="",
                     help="OAM pair: JSON with a 48-entry check-aware table ('tables'[0] or 'gamma'); a second "
                          "core runs it in lockstep and the lower-weight converged solution is output")
+    ap.add_argument("--memory-table3", default="",
+                    help="OAM trio: JSON with a 16-entry table ('tables'[0] or 'gamma', e.g. "
+                         "experiments/results/oam_trio_base_table.json) for a third lockstep core")
+    ap.add_argument("--no-halt", action="store_true",
+                    help="no RL halting (every HALT entry 0): BP runs to convergence or --max-iter, as in the "
+                         "OAM experiments")
     ap.add_argument("--noise-scale", type=float, default=1.0,
                     help="multiply every DEM mechanism probability (--source dem only)")
     ap.add_argument("--train", type=int, default=8000, help="policy training episodes")
@@ -120,6 +126,17 @@ def main():
             raise SystemExit("--memory-table2 must hold a 48-entry check-aware table")
         bp2 = MinSumBP(g, max_iter=a.max_iter, alpha=a.alpha, posterior_avg=a.posterior_avg,
                        memory_table=mem2, memory_split=a.memory_split)
+    mem3 = bp3 = None
+    if a.memory_table3:
+        import json
+        if mem2 is None:
+            raise SystemExit("--memory-table3 needs --memory-table2 (the trio extends the pair)")
+        j = json.loads(Path(a.memory_table3).read_text())
+        mem3 = np.asarray(j["tables"][0] if "tables" in j else j["gamma"], np.float32)
+        if mem3.shape != (16,):
+            raise SystemExit("--memory-table3 must hold a 16-entry table")
+        bp3 = MinSumBP(g, max_iter=a.max_iter, alpha=a.alpha, posterior_avg=a.posterior_avg,
+                       memory_table=mem3, memory_split=a.memory_split)
     if g.num_observables > 32:
         raise SystemExit("kernel packs observables into 32 bits; this code has more")
     print(f"{a.code} r={a.rounds}: checks {g.num_checks}, vars {g.num_vars}, edges {g.num_edges}, "
@@ -137,7 +154,9 @@ def main():
 
     # ---- halting policy
     rm = RewardModel(iter_cost=1.0, osd_cost=20.0, fail_cost=a.fail_cost)
-    if a.policy:
+    if a.no_halt:
+        policy = QHaltingPolicy(min_iter=1, meta={"note": "no halting (export_hls --no-halt)"})
+    elif a.policy:
         policy = QHaltingPolicy.load(a.policy)
     else:
         policy, rep = train_q_policy(bp, train_eps, episodes=a.train, reward=rm, seed=a.seed)
@@ -151,21 +170,28 @@ def main():
     bp_obs = g.logical(res.errors)
     exit_ = res.exit_reason.copy()
     it = res.iterations
-    if bp2 is not None:                                 # OAM pair, as the kernel's bp_iterate_pair
-        rb = bp2.decode(ts, policy=policy)
-        ca = np.isin(res.exit_reason, (EXIT_TRIVIAL, EXIT_CONVERGED))
-        cb = np.isin(rb.exit_reason, (EXIT_TRIVIAL, EXIT_CONVERGED))
+    if bp2 is not None:                     # OAM pair / trio, as the kernel's bp_iterate_pair
+        others = [bp2.decode(ts, policy=policy)] + ([bp3.decode(ts, policy=policy)] if bp3 is not None else [])
         pr = g.prior_llr.astype(np.float32)
-        wa = res.errors.astype(np.float32) @ pr
-        wb = rb.errors.astype(np.float32) @ pr
-        pick = cb & (~ca | (wb < wa))
-        bp_obs = np.where(pick[:, None], g.logical(rb.errors), bp_obs)
+        conv = lambda r: np.isin(r.exit_reason, (EXIT_TRIVIAL, EXIT_CONVERGED))
+        have = conv(res)
+        wbest = res.errors.astype(np.float32) @ pr
+        picked = np.zeros(len(ts), np.int64)
+        for k, rb in enumerate(others, start=1):   # lowest weight among converged cores, ties: lower index
+            ck = conv(rb)
+            wk = rb.errors.astype(np.float32) @ pr
+            take = ck & (~have | (wk < wbest))
+            bp_obs = np.where(take[:, None], g.logical(rb.errors), bp_obs)
+            exit_ = np.where(take, rb.exit_reason, exit_)
+            wbest = np.where(take, wk, wbest)
+            picked[take] = k
+            have = have | ck
+            it = np.maximum(it, rb.iterations)
+        pick = picked > 0
         pred = np.where(pick[:, None], bp_obs, pred)    # not picked: core 0's answer (its OSD-0 if it failed)
-        exit_ = np.where(pick, rb.exit_reason, exit_)
-        fb = ~(ca | cb)
-        it = np.maximum(res.iterations, rb.iterations)
-        print(f"pair: core 1 chosen on {int((pick & ~ca).sum())} shots core 0 did not solve, "
-              f"{int((pick & ca).sum())} by lower weight")
+        fb = ~have
+        for k in range(1, len(others) + 1):
+            print(f"multi-core: core {k} chosen on {int((picked == k).sum())} shots")
     wrong = (pred != to).any(axis=1)
     print(f"golden: LER {wrong.mean():.4f}  mean iters {it.mean():.2f}  p99 {np.percentile(it, 99):.0f}  "
           f"fallback {fb.mean():.3f}  halted {(exit_ == EXIT_HALTED).mean():.3f}")
@@ -203,6 +229,8 @@ def main():
           else "#define RLBP_MEM          0\n"),
          (f"#define RLBP_PAIR         1\n#define RLBP_MEM2_TABLE_INIT {{ {', '.join(f32(x) for x in mem2)} }}\n"
           if mem2 is not None else ""),
+         (f"#define RLBP_TRIO         1\n#define RLBP_MEM3_TABLE_INIT {{ {', '.join(f32(x) for x in mem3)} }}\n"
+          if mem3 is not None else ""),
          f"#define RLBP_MAX_CHK_DEG  {int(deg_c.max())}\n",
          f"#define RLBP_MAX_VAR_DEG  {max(len(x) for x in var_edges)}\n",
          f"#define RLBP_NUM_STATES   {NUM_STATES}\n\n",

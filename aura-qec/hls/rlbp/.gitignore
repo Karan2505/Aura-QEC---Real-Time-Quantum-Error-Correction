@@ -9,3 +9,4 @@ dfx_runtime.txt
 vitis_hls.log
 .hls.failed
 builds/
+board/out_*/

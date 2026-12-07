@@ -1,5 +1,7 @@
 # RL-BP decoder on FPGA (Vitis HLS)
 
+> Three-core OAM trio, BB-72 configurations and the KV260 board test: see [HANDOFF.md](HANDOFF.md).
+
 A synthesisable C++ port of the Layer-3 reference decoder in `src/aura/decoding/`:
 min-sum BP with a zero-syndrome fast path, convergence early exit, and the
 learned RL halting policy. The Python model is the golden reference, and the

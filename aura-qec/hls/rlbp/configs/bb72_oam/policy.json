@@ -1,0 +1,9 @@
+{
+ "format": "aura-rlbp-q/2",
+ "num_states": 1320,
+ "min_iter": 1,
+ "meta": {
+  "note": "no halting (export_hls --no-halt)"
+ },
+ "q": {}
+}

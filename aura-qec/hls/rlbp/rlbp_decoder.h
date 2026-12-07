@@ -15,6 +15,10 @@
 #ifndef RLBP_DECODER_H
 #define RLBP_DECODER_H
 
+// BB-72 has 2,232 variables: the packed hard-decision word is wider than ap_int's default 1024-bit limit
+#ifndef AP_INT_MAX_W
+#define AP_INT_MAX_W 4096
+#endif
 #include <ap_int.h>
 #include "rlbp_graph.h"
 
@@ -67,6 +71,12 @@ typedef float llr_t;
 #ifndef RLBP_PAIR
 #define RLBP_PAIR 0
 #endif
+// OAM trio (RLBP_TRIO = 1, needs RLBP_PAIR = 1): a third core with a second 16-entry table
+// RLBP_MEM3_TABLE_INIT (trained for diversity on the pair's failures) joins the lockstep loop.
+#ifndef RLBP_TRIO
+#define RLBP_TRIO 0
+#endif
+#define RLBP_NCORES (RLBP_TRIO ? 3 : 2)
 #ifdef RLBP_FIXED
 typedef ap_fixed<12, 2, AP_TRN, AP_SAT> mem_t;   // memory strengths in [-0.25, 0.7], step 1/1024
 #else

@@ -40,6 +40,9 @@ static const mem_t MEM_TABLE[16] = RLBP_MEM_TABLE_INIT;
 #if RLBP_PAIR
 static const mem_t MEM_TABLE2[48] = RLBP_MEM2_TABLE_INIT;
 #endif
+#if RLBP_TRIO
+static const mem_t MEM_TABLE3[16] = RLBP_MEM3_TABLE_INIT;
+#endif
 
 static llr_t llr_abs(llr_t x) {
 #pragma HLS INLINE
@@ -56,6 +59,19 @@ static llr_t llr_avg(llr_t a, llr_t b) {
     return llr_t(s >> 1);
 #else
     return (a + b) * 0.5f;
+#endif
+}
+
+// memory-mixed prior (1 - g) * P + g * x.
+// float: exactly numpy's operation order in aura.decoding.MinSumBP (bit-exact golden match);
+// fixed: the equal value P + g * (x - P), which avoids the (1 - g) pre-adder form that
+// HLS 2025.1 mapped to RTL that disagreed with C (see the C/RTL fix in git history).
+static llr_t mem_mix(llr_t p, mem_t g, llr_t x) {
+#pragma HLS INLINE
+#ifdef RLBP_FIXED
+    return llr_t(p + g * (x - p));
+#else
+    return (1.0f - g) * p + g * x;
 #endif
 }
 
@@ -156,9 +172,7 @@ ITER:
                 const int pc = (int)h[0] + (int)h[1] + (int)h[2] + (int)h[3];
                 const int st = ((pc > 3 ? 3 : pc) * 2 + (nh ? 1 : 0)) * 2 + (t > RLBP_MEM_SPLIT ? 1 : 0);
                 const mem_t gm = MEM_TABLE[st];
-                // (1-g)*P + g*tv written as P + g*(tv-P): same exact value, and avoids the
-                // (1 - g) pre-adder form, which HLS 2025.1 mapped to RTL that disagrees with C
-                lam[v] = llr_t(PRIOR[v] + gm * (tv - PRIOR[v]));
+                lam[v] = mem_mix(PRIOR[v], gm, tv);
             }
 #else
             llr_t tv = acc + PRIOR[v];
@@ -212,20 +226,22 @@ POST_AVG:
 }
 
 #if RLBP_PAIR
-// ---- OAM pair: two OAM-BP cores in lockstep on the same syndrome -------------
+// ---- OAM pair / trio: RLBP_NCORES OAM-BP cores in lockstep on the same syndrome --
 // Core 0 uses the 16-state table; core 1 the check-aware 48-state table
 // (state' = 3 * state + min(unsatisfied checks next to the variable, 2), so its prior
-// update follows the syndrome check). Each core stops on its own (converged / RL halt /
-// budget) and then holds its state; the loop ends when both have stopped, so the latency
-// is that of the slower core. Output: the converged solution of lower prior-LLR weight
-// (ties: core 0); if neither converged, core 0's last hard decision and its averaged
-// posterior for OSD-0. Golden model: export_hls.py --memory-table2.
+// update follows the syndrome check); core 2 (RLBP_TRIO) a second 16-state table trained
+// for diversity. Each core stops on its own (converged / RL halt / budget) and then holds
+// its state; the loop ends when all have stopped, so the latency is that of the slowest
+// core. Output: the converged solution of lowest prior-LLR weight (ties: lower core index);
+// if none converged, core 0's last hard decision and its averaged posterior for OSD-0.
+// Golden model: export_hls.py --memory-table2 [--memory-table3].
 static unsigned char bp_iterate_pair(const bool s[RLBP_NUM_CHECKS], int w0,
                                      llr_t tot[RLBP_NUM_VARS], bool hd[RLBP_NUM_VARS], int *t_exit) {
-    llr_t m_vc[2][RLBP_NUM_EDGES], m_cv[2][RLBP_NUM_EDGES];
-    llr_t lam[2][RLBP_NUM_VARS], tt[2][RLBP_NUM_VARS], prev[2][RLBP_NUM_VARS];
-    ap_uint<4> hist[2][RLBP_NUM_VARS];
-    bool hprev[2][RLBP_NUM_VARS], h[2][RLBP_NUM_VARS];
+    const int NC = RLBP_NCORES;
+    llr_t m_vc[NC][RLBP_NUM_EDGES], m_cv[NC][RLBP_NUM_EDGES];
+    llr_t lam[NC][RLBP_NUM_VARS], tt[NC][RLBP_NUM_VARS], prev[NC][RLBP_NUM_VARS];
+    ap_uint<4> hist[NC][RLBP_NUM_VARS];
+    bool hprev[NC][RLBP_NUM_VARS], h[NC][RLBP_NUM_VARS];
     ap_uint<4> st1[RLBP_NUM_VARS];       // core 1: 16-state part of the state, completed after the syndrome check
 #pragma HLS ARRAY_PARTITION variable = m_vc complete dim = 0
 #pragma HLS ARRAY_PARTITION variable = m_cv complete dim = 0
@@ -237,18 +253,23 @@ static unsigned char bp_iterate_pair(const bool s[RLBP_NUM_CHECKS], int w0,
 #pragma HLS ARRAY_PARTITION variable = h complete dim = 0
 #pragma HLS ARRAY_PARTITION variable = st1 complete
     const llr_t alpha = RLBP_ALPHA;
-    int best[2] = {w0, w0}, stall[2] = {0, 0}, tex[2] = {RLBP_MAX_ITER, RLBP_MAX_ITER};
-    bool fin[2] = {false, false};
-    unsigned char rsn[2] = {EXIT_MAX_ITER, EXIT_MAX_ITER};
+    int best[NC], stall[NC], tex[NC];
+    bool fin[NC];
+    unsigned char rsn[NC];
 #pragma HLS ARRAY_PARTITION variable = best complete
 #pragma HLS ARRAY_PARTITION variable = stall complete
 #pragma HLS ARRAY_PARTITION variable = tex complete
 #pragma HLS ARRAY_PARTITION variable = fin complete
 #pragma HLS ARRAY_PARTITION variable = rsn complete
+PINIT_K:
+    for (int k = 0; k < NC; k++) {
+#pragma HLS UNROLL
+        best[k] = w0; stall[k] = 0; tex[k] = RLBP_MAX_ITER; fin[k] = false; rsn[k] = EXIT_MAX_ITER;
+    }
 PINIT_V:
     for (int v = 0; v < RLBP_NUM_VARS; v++) {
 #pragma HLS UNROLL
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < NC; k++) {
 #pragma HLS UNROLL
             lam[k][v] = PRIOR[v];
             hist[k][v] = 0;
@@ -262,8 +283,10 @@ PINIT_V:
 PINIT_E:
     for (int e = 0; e < RLBP_NUM_EDGES; e++) {
 #pragma HLS UNROLL
-        m_vc[0][e] = PRIOR[E_VAR[e]];
-        m_vc[1][e] = PRIOR[E_VAR[e]];
+        for (int k = 0; k < NC; k++) {
+#pragma HLS UNROLL
+            m_vc[k][e] = PRIOR[E_VAR[e]];
+        }
     }
 
 PITER:
@@ -271,7 +294,7 @@ PITER:
 #pragma HLS LOOP_TRIPCOUNT min = 1 max = RLBP_MAX_ITER avg = 3
 #pragma HLS PIPELINE off
     CORE:
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < NC; k++) {
 #pragma HLS UNROLL
             if (fin[k]) continue;
         PCHECK:
@@ -319,11 +342,15 @@ PITER:
                 hprev[k][v] = nh;
                 const int pc = (int)hh[0] + (int)hh[1] + (int)hh[2] + (int)hh[3];
                 const int st = ((pc > 3 ? 3 : pc) * 2 + (nh ? 1 : 0)) * 2 + (t > RLBP_MEM_SPLIT ? 1 : 0);
-                if (k == 0) {
-                    const mem_t gm = MEM_TABLE[st];
-                    lam[0][v] = llr_t(PRIOR[v] + gm * (tv - PRIOR[v]));
+                if (k == 1) {
+                    st1[v] = st;               // finished after the syndrome check (PMEM2)
                 } else {
-                    st1[v] = st;
+#if RLBP_TRIO
+                    const mem_t gm = k == 0 ? MEM_TABLE[st] : MEM_TABLE3[st];
+#else
+                    const mem_t gm = MEM_TABLE[st];
+#endif
+                    lam[k][v] = mem_mix(PRIOR[v], gm, tv);
                 }
 #if RLBP_POST_AVG == 2
                 prev[k][v] = (t == 1) ? tv : tt[k][v];
@@ -363,7 +390,7 @@ PITER:
                         if (p0 + d < p1) cnt += pbit[E_CHK[VAR_EDGE[p0 + d]]];
                     }
                     const mem_t gm = MEM_TABLE2[st1[v] * 3 + (cnt > 2 ? 2 : cnt)];
-                    lam[1][v] = llr_t(PRIOR[v] + gm * (tt[1][v] - PRIOR[v]));
+                    lam[1][v] = mem_mix(PRIOR[v], gm, tt[1][v]);
                 }
             }
             if (unsat < best[k]) { best[k] = unsat; stall[k] = 0; } else { stall[k]++; }
@@ -375,36 +402,64 @@ PITER:
                 fin[k] = true;
             }
         }
-        if (fin[0] && fin[1]) break;
+        bool all = true;
+    PALL:
+        for (int k = 0; k < NC; k++) {
+#pragma HLS UNROLL
+            all = all && fin[k];
+        }
+        if (all) break;
     }
 
-    // ---- select: lower prior-LLR weight among converged cores (ties: core 0)
+    // ---- select: lowest prior-LLR weight among converged cores (ties: lower core index)
 #ifdef RLBP_FIXED
-    typedef ap_fixed<RLBP_LLR_W + 10, RLBP_LLR_I + 10> wgt_t;
+    typedef ap_fixed<RLBP_LLR_W + 12, RLBP_LLR_I + 12> wgt_t;
 #else
     typedef float wgt_t;
 #endif
-    wgt_t wa = 0, wb = 0;
+    wgt_t w[NC];
+#pragma HLS ARRAY_PARTITION variable = w complete
+PW0:
+    for (int k = 0; k < NC; k++) {
+#pragma HLS UNROLL
+        w[k] = 0;
+    }
 PWGT:
     for (int v = 0; v < RLBP_NUM_VARS; v++) {
 #pragma HLS UNROLL
-        if (h[0][v]) wa += PRIOR[v];
-        if (h[1][v]) wb += PRIOR[v];
+        for (int k = 0; k < NC; k++) {
+#pragma HLS UNROLL
+            if (h[k][v]) w[k] += PRIOR[v];
+        }
     }
-    const bool c0 = rsn[0] == EXIT_CONVERGED, c1 = rsn[1] == EXIT_CONVERGED;
-    const bool pick1 = c1 && (!c0 || wb < wa);
+    int pick = 0;
+    bool have = rsn[0] == EXIT_CONVERGED;
+    wgt_t wbest = w[0];
+    int tmax = tex[0];
+PSEL:
+    for (int k = 1; k < NC; k++) {
+#pragma HLS UNROLL
+        const bool ck = rsn[k] == EXIT_CONVERGED;
+        if (ck && (!have || w[k] < wbest)) { pick = k; wbest = w[k]; have = true; }
+        if (tex[k] > tmax) tmax = tex[k];
+    }
 POUT:
     for (int v = 0; v < RLBP_NUM_VARS; v++) {
 #pragma HLS UNROLL
-        hd[v] = pick1 ? h[1][v] : h[0][v];
+        bool hv = h[0][v];
+        for (int k = 1; k < NC; k++) {
+#pragma HLS UNROLL
+            if (pick == k) hv = h[k][v];
+        }
+        hd[v] = hv;
 #if RLBP_POST_AVG == 2
-        tot[v] = llr_avg(prev[0][v], tt[0][v]);     // OSD input (used only when neither converged)
+        tot[v] = llr_avg(prev[0][v], tt[0][v]);     // OSD input (used only when no core converged)
 #else
         tot[v] = tt[0][v];
 #endif
     }
-    *t_exit = tex[0] > tex[1] ? tex[0] : tex[1];
-    return (c0 || c1) ? (unsigned char)EXIT_CONVERGED : rsn[0];
+    *t_exit = tmax;
+    return have ? (unsigned char)EXIT_CONVERGED : rsn[0];
 }
 #endif
 
