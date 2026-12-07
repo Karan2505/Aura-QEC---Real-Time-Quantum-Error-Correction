@@ -66,10 +66,14 @@ def main():
     ap.add_argument("--quick", action="store_true", help="only OAM-16 and the pair (probe the LER scale)")
     ap.add_argument("--seed", type=int, default=3)
     ap.add_argument("--out", default="")
+    ap.add_argument("--chunk", type=int, default=10000, help="shots decoded at once (memory)")
+    ap.add_argument("--no-trio", action="store_true", help="skip the diversity-trained third table")
     a = ap.parse_args()
     res = HERE / "results"
     t16 = np.array(json.loads((res / "oam_gamma_bb72.json").read_text())["gamma"], np.float32)
     t48 = np.array(json.loads((res / "oam2_tables_unsat_L1_S1.json").read_text())["tables"][0], np.float32)
+    f3 = res / "oam_trio_base_table.json"
+    t3 = np.array(json.loads(f3.read_text())["tables"][0], np.float32) if f3.exists() and not a.no_trio else None
     rounds = default_rounds(a.code)
     rows = []
     outp = Path(a.out) if a.out else res / f"standard_noise{'_quick' if a.quick else ''}.csv"
@@ -77,60 +81,73 @@ def main():
         dem = uniform_dem(a.code, rounds, p, HERE / "cache")
         g = TannerGraph(dem)
         _, s, o = g.sample(a.shots, np.random.default_rng([a.seed, 11, int(round(p * 1e6))]))
-        W, IT = {}, {}
+        def decode_chunk(sc, oc, ci):
+            """All decoders on one block of shots -> {name: (wrong, iterations)} (keeps peak memory low)."""
+            R = {}
 
-        def run(name, fn):
-            t0 = time.perf_counter()
-            w, it = fn()
+            def oam(table, feat, cap):
+                return OAM2(g, feat, (cap,)).decode(sc, table[None])
+
+            for cap in ((200,) if a.quick else (200, 100)):
+                p1, ok1, it1, w1 = oam(t16, "base", cap)
+                p2, ok2, it2, w2 = oam(t48, "unsat", cap)
+                if cap == 200:
+                    R["oam16_cap200"] = (ler_of(p1, ok1, sc, oc), it1)
+                    R["oam48_cap200"] = (ler_of(p2, ok2, sc, oc), it2)
+                pp = np.where((w2 < w1)[:, None], p2, p1)
+                R[f"oam_pair_cap{cap}x2"] = (ler_of(pp, ok1 | ok2, sc, oc), it1 + it2)
+                if t3 is not None and cap == 200:
+                    p3, ok3, it3, w3 = oam(t3, "base", cap)
+                    ppt = np.where((w3 < np.minimum(w1, w2))[:, None], p3, pp)
+                    R["oam_trio_cap200x3"] = (ler_of(ppt, ok1 | ok2 | ok3, sc, oc), it1 + it2 + it3)
+                del p1, p2, pp
+            if not a.quick:
+                fx = np.full(16, 0.125, np.float32)
+                pr, ok, it, _ = OAM2(g, "base", (200,)).decode(sc, fx[None])
+                R["memory_bp_g0.125_cap200"] = (ler_of(pr, ok, sc, oc), it)
+                for S, legs, budget, name in ((1, 301, 200, "relay1_budget200"), (5, 601, 1000, "relay5_budget1000")):
+                    rb = RelayBP(g, alpha=1.0, legs=legs, solutions=S, seed=a.seed + 1000 * ci, budget=budget)
+                    pr, ok, it, _ = rb.decode(sc)
+                    R[name] = ((pr != oc).any(axis=1), it)
+                    del rb
+                r = MinSumBP(g, max_iter=30, posterior_avg=2).decode(sc)
+                pr = g.logical(r.errors)
+                for i in np.nonzero(~r.converged)[0]:
+                    pr[i], _, _ = osd0(g, sc[i], r.posterior[i])
+                R["bposd0_avg2_30it"] = ((pr != oc).any(axis=1), r.iterations.astype(np.int64))
+            return R
+
+        W, IT = {}, {}
+        t0 = time.perf_counter()
+        parts = []
+        for ci, st in enumerate(range(0, len(s), a.chunk)):
+            parts.append(decode_chunk(s[st:st + a.chunk], o[st:st + a.chunk], ci))
+            print(f"p={p:g} block {ci + 1}: shots {st}-{min(st + a.chunk, len(s))} done "
+                  f"({time.perf_counter() - t0:.0f} s)", flush=True)
+        for name in parts[0]:
+            w = np.concatenate([q[name][0] for q in parts])
+            it = np.concatenate([q[name][1] for q in parts])
             W[name], IT[name] = w, it
             k = int(w.sum())
             lo, hi = wilson(k, len(s))
             print(f"p={p:g} {name:<22} LER {k / len(s):.3e} [{lo:.2e},{hi:.2e}]  iters mean {it.mean():6.1f} "
-                  f"p99 {np.percentile(it, 99):5.0f} max {it.max():5d}  ({time.perf_counter() - t0:.0f} s)",
-                  flush=True)
+                  f"p99 {np.percentile(it, 99):5.0f} max {it.max():5d}", flush=True)
             rows.append({"code": a.code, "rounds": rounds, "p": p, "decoder": name, "shots": len(s), "errors": k,
                          "ler": k / len(s), "ci_lo": lo, "ci_hi": hi, "mean_iter": float(it.mean()),
                          "p99_iter": float(np.percentile(it, 99)), "max_iter": int(it.max())})
-
-        def oam(table, feat, cap):
-            pr, ok, it, w = OAM2(g, feat, (cap,)).decode(s, table[None])
-            return pr, ok, it, w
-
-        out = {}
-        for cap in ((200,) if a.quick else (200, 100)):
-            out[("16", cap)] = oam(t16, "base", cap)
-            out[("48", cap)] = oam(t48, "unsat", cap)
-        for cap in ((200,) if a.quick else (200, 100)):
-            p1, ok1, it1, w1 = out[("16", cap)]
-            p2, ok2, it2, w2 = out[("48", cap)]
-            if cap == 200:
-                run("oam16_cap200", lambda: (ler_of(p1, ok1, s, o), it1))
-                run("oam48_cap200", lambda: (ler_of(p2, ok2, s, o), it2))
-            take = w2 < w1
-            pp = np.where(take[:, None], p2, p1)
-            run(f"oam_pair_cap{cap}x2", lambda: (ler_of(pp, ok1 | ok2, s, o), it1 + it2))
-        if not a.quick:
-            fx = np.full(16, 0.125, np.float32)
-            pr, ok, it, _ = OAM2(g, "base", (200,)).decode(s, fx[None])
-            run("memory_bp_g0.125_cap200", lambda: (ler_of(pr, ok, s, o), it))
-            for S, legs, budget, name in ((1, 301, 200, "relay1_budget200"), (5, 601, 1000, "relay5_budget1000")):
-                rb = RelayBP(g, alpha=1.0, legs=legs, solutions=S, seed=a.seed, budget=budget)
-                pr, ok, it, _ = rb.decode(s)
-                run(name, lambda: (((pr != o).any(axis=1)), it))
-            r = MinSumBP(g, max_iter=30, posterior_avg=2).decode(s)
-            pr = g.logical(r.errors)
-            for i in np.nonzero(~r.converged)[0]:
-                pr[i], _, _ = osd0(g, s[i], r.posterior[i])
-            run("bposd0_avg2_30it", lambda: (((pr != o).any(axis=1)), r.iterations.astype(np.int64)))
-        ref = W["oam_pair_cap200x2"]
-        for name in W:
-            if name != "oam_pair_cap200x2":
-                pv, b, c = mcnemar(ref, W[name])
-                print(f"p={p:g} McNemar oam_pair_cap200x2 vs {name}: only-pair-wrong {b}, only-other-wrong {c}, "
-                      f"p = {pv:.3g}", flush=True)
-                for r_ in rows:
-                    if r_["p"] == p and r_["decoder"] == name:
-                        r_.update(pair_only_wrong=b, other_only_wrong=c, mcnemar_p_vs_pair=pv)
+        del parts
+        for refn, key in (("oam_pair_cap200x2", "pair"), ("oam_trio_cap200x3", "trio")):
+            if refn not in W:
+                continue
+            for name in W:
+                if name != refn:
+                    pv, b, c = mcnemar(W[refn], W[name])
+                    print(f"p={p:g} McNemar {refn} vs {name}: only-{key}-wrong {b}, only-other-wrong {c}, "
+                          f"p = {pv:.3g}", flush=True)
+                    for r_ in rows:
+                        if r_["p"] == p and r_["decoder"] == name:
+                            r_.update({f"{key}_only_wrong": b, f"other_only_wrong_vs_{key}": c,
+                                       f"mcnemar_p_vs_{key}": pv})
         write_rows(rows, outp)  # after every p, so a killed run keeps the finished points
 
 
