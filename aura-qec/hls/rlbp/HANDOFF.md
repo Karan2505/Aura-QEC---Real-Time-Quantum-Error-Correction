@@ -17,7 +17,7 @@ Nothing after that has been run.
 | Item | Status on the laptop |
 |---|---|
 | Three-core kernel (`RLBP_TRIO`, in `rlbp_decoder.cpp`) | float C-sim bit-exact against the Python golden model; fixed-point C-sim passes |
-| Configurations in `configs/` (header + 1,000 golden vectors each) | `s3_oam`, `s3_pair`, `s3_trio` (surface-3, fits the KV260); `bb72_oam`, `bb72_pair`, `bb72_trio` (BB-72, 6 rounds: 252 checks, 2,232 variables, 8,244 edges) |
+| Configurations in `configs/` (header + 1,000 golden vectors each) | `s3_oam`, `s3_pair`, `s3_trio` (surface-3, fits the KV260); `s5_oam`, `s5_pair`, `s5_trio` (surface-5, 5 rounds: 72 checks, 301 variables, 566 edges); `bb72_oam`, `bb72_pair`, `bb72_trio` (BB-72, 6 rounds: 252 checks, 2,232 variables, 8,244 edges) |
 | `csim_all.sh` | C-sim of every config with plain g++ (seconds) |
 | `run_config.sh` (Linux) / `run_builds.ps1` (Windows) | stage a config into `builds/<name>/` and run csim, csynth, cosim, impl |
 | `board/build_board.sh`, `board/bd_kv260.tcl` | AXI4-Lite IP, then the Vivado block design and bitstream. **Written but not run; Vivado is too large for the laptop.** |
@@ -56,6 +56,9 @@ lines on the laptop were:
 | s3_oam | 0.0190 / 0.0200 | 1, 3, 2, 1 |
 | s3_pair | 0.0200 / 0.0190 | 2, 3, 4, 1 |
 | s3_trio | 0.0190 / 0.0190 | 2, 4, 2, 0 |
+| s5_oam | 0.0100 / 0.0100 | 12, 21, 2, 2 |
+| s5_pair | 0.0100 / 0.0100 | 17, 27, 0, 2 |
+| s5_trio | 0.0100 / 0.0090 | 12, 33, 1, 1 |
 | bb72_oam | 0.0520 / 0.0520 | 6, 541, 42, 38 |
 | bb72_pair | 0.0520 / 0.0560 | 1, 579, 40, 37 |
 | bb72_trio | 0.0490 / 0.0530 | 2, 640, 32, 32 |
@@ -107,6 +110,32 @@ The bitstream is fixed point, so the board should reproduce the **fixed-point C-
 Any other numbers mean a hardware/software mismatch, and are worth reporting with
 `board_results.csv`. The script also prints the host time per decode, which is mostly Python MMIO
 overhead. The kernel latency itself is the co-sim cycle count divided by the clock.
+
+### 3b. Surface-5 (a 16 GB Linux machine should be enough for one core)
+
+A surface-5 build has never completed: on the 7.5 GB laptop, HLS ran out of memory during
+scheduling (`Starting scheduling ...`). One core is modelled at about 54k LUT, which fits the KV260
+(117k LUT). The pair (about 108k) and the trio (about 160k) are only wanted as synthesis estimates.
+
+Before starting, on a 16 GB machine:
+
+```bash
+sudo fallocate -l 16G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+```
+
+The swap turns a memory peak into a slowdown instead of a killed job. Close everything else, and
+run one build at a time. Watch `free -h` in a second terminal.
+
+```bash
+./run_config.sh s5_oam "csim csynth"     # first: does HLS scheduling fit? note the peak memory
+./run_config.sh s5_oam                   # if it did: full flow incl. cosim and implementation
+./run_config.sh s5_pair "csim csynth"    # synthesis estimate only
+./run_config.sh s5_trio "csim csynth"    # synthesis estimate only
+```
+
+`run_config.sh` reuses the build folder, so the second `s5_oam` command repeats csynth. That is
+fine. If csynth runs out of memory even with swap, stop and send `flow.log` and the peak from
+`free -h`: that is a result too.
 
 ### 4. BB-72 synthesis estimate (long; run in tmux or screen)
 
