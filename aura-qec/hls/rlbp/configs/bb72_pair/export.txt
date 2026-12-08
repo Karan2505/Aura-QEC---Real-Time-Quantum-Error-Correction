@@ -1,0 +1,4 @@
+bb:72 r=6: checks 252, vars 2232, edges 8244, observables 12
+multi-core: core 1 chosen on 175 shots
+golden: LER 0.0560  mean iters 18.32  p99 200  fallback 0.005  halted 0.000
+wrote hls\rlbp\configs\bb72_pair\rlbp_graph.h, hls\rlbp\configs\bb72_pair\vectors.txt, hls\rlbp\configs\bb72_pair\policy.json
